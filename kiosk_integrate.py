@@ -2,23 +2,23 @@
 import asyncio
 import builtins
 import csv
+import glob
 import json
-import shutil
+import os
+import select
 import socket
-import subprocess
+import threading
 import time
 import urllib.request
 import urllib.error
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
 from bleak import BleakClient, BleakScanner
 from bleak.args.bluez import BlueZNotifyArgs
-import pexpect
-from dbus_fast.aio import MessageBus
-from dbus_fast import BusType, Variant, Message, MessageType
 
 try:
     import board
@@ -40,48 +40,47 @@ STATUS_URL           = "https://prod.o-health.in/api/v2/vitals/updateStatus"
 
 KIOSK_ID             = socket.gethostname()
 SPOOL_DIR            = Path.home() / "vitals_spool"
-VIDEO_BASE_DIR       = Path.home() / "videos"
-ALT_VIDEO_ROOT       = Path("/home/rpi28/VIDEOS")
 LOG_DIR              = Path.home() / "vitals_logs"
 CONSOLE_LOG_PATH     = LOG_DIR / "vitals_kiosk_console.log"
 SESSION_CSV_PATH     = LOG_DIR / "vitals_kiosk_sessions.csv"
-DOWNLOADS_DIR        = Path("/home/rpi28/Downloads")
+DOWNLOADS_DIR        = Path("/home/rpi30/Downloads")
 DOWNLOADS_LOG_PATH   = DOWNLOADS_DIR / "logsuser.txt"
 DOWNLOADS_CSV_PATH   = DOWNLOADS_DIR / "logs.csv"
 
 PUSH_TIMEOUT                 = 10
 PUSH_RETRIES                 = 2
 PUSH_RETRY_DELAY             = 5
-SCAN_TIMEOUT                 = 8
 CONNECT_TIMEOUT              = 30
 BP_CONNECT_TIMEOUT           = 15
 POLL_INTERVAL_SECS           = 15
 POLL_TIMEOUT_SECS            = 8
 BP_MEASURE_TIMEOUT           = 90
 SPO2_MEASURE_TIMEOUT         = 90
-SPO2_CONNECT_TIMEOUT         = 15
-SPO2_SCAN_TIMEOUT            = 20
 SPO2_MIN_VALID               = 70
 SPO2_STABLE_COUNT            = 3
 PATIENT_IDLE_PRINT_EVERY     = 60
-TEMP_WAIT_AFTER_SPO2         = 0
-CAMERA_DEVICE                = "/dev/video0"
-CAMERA_RECORD_SECS           = 5
 GLUC_ON_SECS                 = 10
 LOCKOUT_SECS                 = 180
-POST_PRIMARY_FALLBACK_SCAN_SECS = 10
 BLE_DEBUG_LOG                = False
 
-BP_ALLOWED_MAC   = "FF:FF:11:9C:97:2C"   # JPD BPM (rpi 28)
-SPO2_ALLOWED_MAC = "10:22:33:0C:AA:11"   # YK-80B (rpi 28)
-GLUC_ALLOWED_MAC = "EC:09:C9:09:A3:3F"   # meter+25550596 (rpi 28)
+# Session state machine
+SESSION_IDLE_SECS            = 120  # end the session this long after the last sensor activity
+BLE_ON_FRESH_SECS            = 3    # a BLE sensor counts as "on" if advertised within this window
+BLE_REARM_GAP_SECS           = 8    # after a reading, BLE sensor must go silent this long before the NEXT patient can use it
+CAPTURE_RETRY_SECS           = 3    # a capture that got no reading may retry after this delay
+CAPTURE_MAX_FAILS            = 2    # failed attempts per sensor per patient before waiting for a power-cycle
+SPO2_REARM_FINGER_OUT_SECS   = 3    # finger out this long before SpO2 can be re-read
+SPO2_BOOT_IGNORE_SECS        = 10   # ignore the oximeter's first USB connect right after boot
+SENSORS                      = ("bp", "spo2", "temp")
+
+BP_ALLOWED_MAC   = "FF:FF:11:9C:91:35"
+GLUC_ALLOWED_MAC = "EC:09:C9:09:A3:3F"
+# SpO2 is the USB CMS50E (see "SpO2 — Contec CMS50E over USB HID" below), no MAC.
 
 BP_NAME_HINTS    = ["JPD", "BPM", "TRACKY"]
-SPO2_NAME_HINTS  = ["YK-80B", "OXIMETER", "MY OXIMETER"]
 GLUC_NAME_HINTS  = ["METER+", "METER"]
 
 BP_NOTIFY        = "0000fff1-0000-1000-8000-00805f9b34fb"
-SPO2_NOTIFY      = "cdeacd81-5235-4c07-8846-93a37ee6b86d"
 NOTIFY_ARGS      = BlueZNotifyArgs(use_start_notify=True)
 
 NULL_BP   = {"sys": None, "dia": None, "pul": None}
@@ -91,10 +90,23 @@ NULL_TEMP = {"ambient_c": None, "object_c": None, "object_c_raw": None,
 
 TEMP_SERVICE_UUID        = "0000fff0-0000-1000-8000-00805f9b34fb"
 TEMP_NOTIFY_UUID         = "0000fff3-0000-1000-8000-00805f9b34fb"
-TEMP_ALLOWED_MAC         = "FF:FF:11:70:78:95"   # My Thermometer (rpi 28)
+TEMP_ALLOWED_MAC         = "FF:FF:11:70:71:1F"   # My Thermometer
 TEMP_NAME_HINTS          = ["THERMOMETER", "MY THERMOMETER"]
 TEMP_BLE_CONNECT_TIMEOUT = 60
 TEMP_BLE_MEASURE_TIMEOUT = 90
+
+# Local Socket.IO link to the VAD daemon's server on 127.0.0.1:8790 (vitals_local_socket.py): every payload
+# POSTed to the backend is ALSO handed to it, and the daemon sends it to the app. The backend path is
+# untouched. Set in main().
+LOCAL_SOCK = None
+
+def _local_publish(event: str, payload: dict):
+    if LOCAL_SOCK is None:
+        return
+    try:
+        LOCAL_SOCK.publish(event, payload)
+    except Exception as e:
+        print(f"  [LocalSock] publish {event} failed (non-fatal): {type(e).__name__}: {e}")
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -230,6 +242,7 @@ def update_status(sensor: str, event: str):
     }
     print(f"  [Status] updateStatus -> {sensor}:{event}")
     _track(_fire_status(payload))
+    _local_publish("vitals_status", payload)
 
 async def _fire_status(payload: dict):
     body = json.dumps(payload).encode("utf-8")
@@ -494,84 +507,90 @@ class LEDController:
             self._all_off()
 
 # ---------------------------------------------------------------------------
-# BLE helpers
+# BLE watcher — one continuous scan; sensors are "on" while they advertise
 # ---------------------------------------------------------------------------
 
 def _normalize_mac(addr):
     return (addr or "").strip().upper()
 
-def _is_bp_device(dev):
-    if not dev:
-        return False
-    return _normalize_mac(dev.address) == _normalize_mac(BP_ALLOWED_MAC)
 
-def _is_spo2_device(dev):
-    if not dev:
-        return False
-    return _normalize_mac(dev.address) == _normalize_mac(SPO2_ALLOWED_MAC)
+class BleWatcher:
+    def __init__(self, macs):
+        self.macs = {_normalize_mac(m) for m in macs}
+        self.last_seen = {m: 0.0 for m in self.macs}
+        self.devices = {}
+        self._scanner = None
+        self._scanning = False
 
-async def scan_known_devices(timeout=SCAN_TIMEOUT):
-    found_bp   = None
-    found_spo2 = None
-    try:
-        devices = await BleakScanner.discover(timeout=timeout, return_adv=False)
-    except Exception as e:
-        print(f"  [BLE] Scan failed: {type(e).__name__}: {e}")
-        return None, None
-    for dev in devices:
+    def _on_adv(self, device, adv):
+        mac = _normalize_mac(device.address)
         if BLE_DEBUG_LOG:
-            print(f"  [BLE seen] {dev.name or '(unnamed)'} @ {dev.address}")
-        if _is_bp_device(dev):
-            found_bp = dev
-            print(f"  [BLE match] BP candidate: {dev.name or '(unnamed)'} @ {dev.address}")
-        if _is_spo2_device(dev):
-            found_spo2 = dev
-            print(f"  [BLE match] SpO2 candidate: {dev.name or '(unnamed)'} @ {dev.address}")
-    return found_bp, found_spo2
+            print(f"  [BLE seen] {device.name or '(unnamed)'} @ {mac}")
+        if mac in self.macs:
+            self.last_seen[mac] = time.monotonic()
+            self.devices[mac] = device
 
-async def scan_for_specific_device(kind: str, timeout: int, leds=None):
-    print(f"  [{kind}] Scanning up to {timeout}s for connection...")
-    try:
-        start = time.monotonic()
-        while time.monotonic() - start < timeout:
-            remaining = timeout - (time.monotonic() - start)
-            pass_timeout = min(5, max(2, remaining))
-            bp_dev, spo2_dev = await scan_known_devices(timeout=pass_timeout)
-            if kind == "BP" and bp_dev:
-                print(f"  [BP] Found during secondary scan: {bp_dev.name or '(unnamed)'} @ {bp_dev.address}")
-                return bp_dev
-            if kind == "SpO2" and spo2_dev:
-                print(f"  [SpO2] Found during secondary scan: {spo2_dev.name or '(unnamed)'} @ {spo2_dev.address}")
-                return spo2_dev
-            await asyncio.sleep(0.5)
-        print(f"  [{kind}] Not found within {timeout}s — skipping {kind}.")
-        return None
-    finally:
-        pass
+    def _make_scanner(self):
+        try:
+            from bleak.args.bluez import BlueZScannerArgs
+            return BleakScanner(detection_callback=self._on_adv,
+                                bluez=BlueZScannerArgs(filters={"DuplicateData": True}))
+        except Exception:
+            return BleakScanner(detection_callback=self._on_adv)
 
-async def wait_for_patient_device(leds=None):
-    print("\n>>> WAITING FOR PATIENT — power on BP cuff OR SpO2 to begin <<<\n")
-    if leds:
-        leds.set_spo2_in_wait(False)
-    last_print = time.time()
-    started = time.time()
-    while True:
-        bp_dev, spo2_dev = await scan_known_devices(timeout=SCAN_TIMEOUT)
-        if leds:
-            leds.set_spo2_in_wait(spo2_dev is not None)
-        if bp_dev or spo2_dev:
-            if bp_dev:
-                print(f"  ✓ BP detected: {bp_dev.name or '(unnamed)'} @ {bp_dev.address}")
-            if spo2_dev:
-                print(f"  ✓ SpO2 detected: {spo2_dev.name or '(unnamed)'} @ {spo2_dev.address}")
-            if bp_dev and spo2_dev:
-                print("  ✓ Both devices found — will run BP + SpO2 in parallel")
-            return bp_dev, spo2_dev
-        now = time.time()
-        if now - last_print >= PATIENT_IDLE_PRINT_EVERY:
-            print(f"  ... still waiting ({int((now - started) / 60)} min elapsed)")
-            last_print = now
-        await asyncio.sleep(2)
+    async def start_scan(self):
+        if self._scanning:
+            return
+        try:
+            if self._scanner is None:
+                self._scanner = self._make_scanner()
+            await self._scanner.start()
+            self._scanning = True
+        except Exception as e:
+            print(f"  [BLE] Scan start failed: {type(e).__name__}: {e}")
+            self._scanner = None
+
+    async def stop_scan(self):
+        if not self._scanning:
+            return
+        try:
+            await self._scanner.stop()
+        except Exception:
+            pass
+        self._scanning = False
+
+    async def keep_scanning(self):
+        """Restart the scan if it fails; runs forever."""
+        while True:
+            if not self._scanning and not _ble_adapter_lock.locked():
+                await self.start_scan()
+            await asyncio.sleep(2)
+
+    def touch(self, mac):
+        self.last_seen[_normalize_mac(mac)] = time.monotonic()
+
+    def is_on(self, mac):
+        return time.monotonic() - self.last_seen[_normalize_mac(mac)] < BLE_ON_FRESH_SECS
+
+    def silent_for(self, mac):
+        return time.monotonic() - self.last_seen[_normalize_mac(mac)]
+
+    def device(self, mac):
+        return self.devices.get(_normalize_mac(mac))
+
+
+BLE = BleWatcher([BP_ALLOWED_MAC, TEMP_ALLOWED_MAC])
+
+
+@asynccontextmanager
+async def ble_exclusive():
+    """Serialise BLE connects and pause scanning while connecting (more reliable on BlueZ)."""
+    async with _ble_adapter_lock:
+        await BLE.stop_scan()
+        try:
+            yield
+        finally:
+            await BLE.start_scan()
 
 # ---------------------------------------------------------------------------
 # BP Session
@@ -645,7 +664,7 @@ class BPSession:
 
         try:
             update_status("bp", "start")
-            async with _ble_adapter_lock:
+            async with ble_exclusive():
                 await client.connect()
             print("  [BP] Connected ✓")
             await asyncio.sleep(0.5)
@@ -681,183 +700,249 @@ class BPSession:
         return self.result
 
 # ---------------------------------------------------------------------------
-# SpO2 — YK-80B / My Oximeter (with built-in retry mechanism)
+# SpO2 — Contec CMS50E over USB HID (28e9:028a), replaces the BLE YK-80B
 # ---------------------------------------------------------------------------
+# Protocol (64-byte unnumbered HID reports, 7-bit sum checksum on every message)
+# from pulseoxdl, https://codeberg.org/klimd/pulseoxdl. Live stream messages:
+#   EB 00 ?? wave bar ck          ~60/s   bar 0x60 = finger out
+#   EB 01 fl pr spo2 piL piH ck   ~1/s    pr += 0x80 if fl & 0x02; spo2 0x7F = finger out
 
-SPO2_READINGS        = 10          
-SPO2_FRAME_ORDER     = "pr_spo2"    
-SPO2_PREFERRED_UUIDS = ("cdeacd81", "0000ffe2", "cdeacb81")
+SPO2_READINGS        = 5      # valid 1 Hz readings to collect; the last one is reported
+SPO2_FINGER_WAIT     = 90     # oximeter on but no finger: wait this long before giving up
+USB_OXI_VID, USB_OXI_PID = 0x28E9, 0x028A
+USB_OXI_REPORT_LEN   = 64
+
 
 def _spo2_valid(spo2, pr):
     return SPO2_MIN_VALID <= spo2 <= 100 and 30 <= pr <= 250
 
-def _close_btctl(child):
-    if not child:
-        return
-    for command in ("scan off", f"disconnect {SPO2_ALLOWED_MAC}", "quit"):
+
+def _oxi_ck(data):
+    return sum(data) & 0x7F
+
+
+def _oxi_cmd(*b):
+    return bytes(b) + bytes([_oxi_ck(b)])
+
+
+OXI_CMD_STOP      = bytes([0x7D, 0x81, 0xA7] + [0x80] * 6 + [0x7D, 0x81, 0xA2] + [0x80] * 6)
+OXI_CMD_INIT0     = bytes([0x82, 0x02])
+OXI_CMD_INIT1     = bytes([0x80, 0x00])
+OXI_CMD_USER      = _oxi_cmd(0x8E, 0x03)
+OXI_CMD_MODEL     = _oxi_cmd(0x81)
+OXI_CMD_LIVE_WAVE = _oxi_cmd(0x9B, 0x00)
+OXI_CMD_LIVE_MEAS = _oxi_cmd(0x9B, 0x01)
+OXI_CMD_PING      = _oxi_cmd(0x9A)
+
+
+class UsbOximeter:
+    """Streams the USB oximeter continuously in a background thread.
+
+    Reconnects by itself when the oximeter is unplugged, powered off or the hub
+    drops it. The asyncio side only reads the shared state.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stop = False
+        self.connected = False
+        self.seq = 0                 # increments on every measurement message
+        self.on_count = 0            # increments every time the oximeter powers on / connects
+        self.latest = None           # (spo2, pr, pi) of the last measurement message
+        self._last_finger_t = 0.0    # last time a waveform sample showed a finger
+        self.last_valid_t = 0.0      # last time a valid SpO2/PR measurement arrived
+        self._thread = threading.Thread(target=self._run, name="usb-oximeter", daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        self._stop = True
+
+    def is_on_since(self, base_count):
+        """True if the oximeter powered on after base_count was taken, or a finger is in."""
+        with self._lock:
+            powered_on = self.connected and self.on_count != base_count
+        return powered_on or self.finger_in()
+
+    def reading_valid(self, within=2.5):
+        """True while the oximeter is streaming valid SpO2/PR values (finger in, measuring)."""
+        with self._lock:
+            return self.connected and time.monotonic() - self.last_valid_t < within
+
+    def finger_in(self, within=2.0):
+        with self._lock:
+            return self.connected and time.monotonic() - self._last_finger_t < within
+
+    def snapshot(self):
+        with self._lock:
+            return self.seq, self.latest
+
+    # -- device I/O (thread only) --------------------------------------------
+
+    @staticmethod
+    def _find_hidraw():
+        want = f"HID_ID=0003:{USB_OXI_VID:08X}:{USB_OXI_PID:08X}"
+        for dev in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+            try:
+                with open(os.path.join(dev, "device", "uevent")) as f:
+                    if want in f.read().upper():
+                        return "/dev/" + os.path.basename(dev)
+            except OSError:
+                pass
+        return None
+
+    @staticmethod
+    def _write(fd, data):
+        os.write(fd, b"\x00" + bytes(data).ljust(USB_OXI_REPORT_LEN, b"\x00"))
+
+    @staticmethod
+    def _read(fd, timeout):
+        r, _, _ = select.select([fd], [], [], timeout)
+        if not r:
+            return None
         try:
-            child.sendline(command)
-        except Exception:
+            return os.read(fd, USB_OXI_REPORT_LEN)
+        except BlockingIOError:
+            return None
+
+    def _drain(self, fd):
+        while self._read(fd, 0.05) is not None:
             pass
-    try:
-        child.close()
-    except Exception:
-        pass
 
-def _bluetoothctl_connect_spo2():
-    print("  [SpO2] Connecting through bluetoothctl...")
-    try:
-        subprocess.run(["pkill", "-f", "bluetoothctl"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.5)
-    except Exception:
-        pass
+    def _exchange(self, fd, cmd, first, timeout=2.0):
+        self._drain(fd)
+        self._write(fd, cmd)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            r = self._read(fd, 0.5)
+            if r and r[0] == first:
+                return r
+        return None
 
-    # Retry connection loop up to 2 times
-    for attempt in range(1, 3):
-        if attempt > 1:
-            print(f"  [SpO2] Retrying bluetoothctl connection (attempt {attempt}/2)...")
-            time.sleep(2)
+    def _start_live(self, fd):
+        self._drain(fd)
+        self._write(fd, OXI_CMD_LIVE_WAVE)
+        self._write(fd, OXI_CMD_LIVE_MEAS)
 
-        child = pexpect.spawn("bluetoothctl", encoding="utf-8", timeout=10)
-        try:
-            time.sleep(0.5)
-            child.sendline(f"disconnect {SPO2_ALLOWED_MAC}")
-            time.sleep(0.5)
-            child.sendline("scan on")
-            print("  [SpO2] Scanning for devices...")
-            time.sleep(3)
-            child.sendline(f"trust {SPO2_ALLOWED_MAC}")
-            time.sleep(0.5)
-            child.sendline(f"connect {SPO2_ALLOWED_MAC}")
-            print("  [SpO2] Connecting...")
-            index = child.expect(
-                [r"ServicesResolved: yes", r"Connection successful",
-                 r"Failed to connect", pexpect.TIMEOUT, pexpect.EOF],
-                timeout=25,
-            )
-            if index in (0, 1):
-                print("  [SpO2] Connected via bluetoothctl ✓")
-                return child
-            print(f"  [SpO2] bluetoothctl attempt {attempt} failed.")
-            _close_btctl(child)
-        except Exception as e:
-            print(f"  [SpO2] bluetoothctl error on attempt {attempt}: {type(e).__name__}: {e}")
-            _close_btctl(child)
-    return None
+    def _handle_report(self, rep):
+        got = False
+        i = 0
+        while i + 1 < len(rep) and rep[i] == 0xEB:
+            kind = rep[i + 1]
+            n = 6 if kind == 0x00 else 8 if kind == 0x01 else 3 if kind == 0x7F else 0
+            if not n or i + n > len(rep):
+                break
+            m = rep[i:i + n]
+            i += n
+            if _oxi_ck(m[:-1]) != m[-1]:
+                continue
+            got = True
+            if kind == 0x00:
+                if m[4] != 0x60:
+                    with self._lock:
+                        self._last_finger_t = time.monotonic()
+            elif kind == 0x01:
+                spo2 = m[4]
+                pr = m[3] + (0x80 if m[2] & 0x02 else 0)
+                pi = None if m[5] == 0x7F else round((m[5] + (m[6] << 7)) / 100, 2)
+                with self._lock:
+                    self.seq += 1
+                    self.latest = (spo2, pr, pi)
+                    if _spo2_valid(spo2, pr):
+                        self.last_valid_t = time.monotonic()
+        return got
 
-async def _find_spo2_notify_characteristic(bus):
-    root_intro = await bus.introspect("org.bluez", "/")
-    root_obj = bus.get_proxy_object("org.bluez", "/", root_intro)
-    om = root_obj.get_interface("org.freedesktop.DBus.ObjectManager")
-    managed = await om.call_get_managed_objects()
-    suffix = SPO2_ALLOWED_MAC.upper().replace(":", "_")
-    candidates = []
-    for path, interfaces in managed.items():
-        if suffix not in path.upper():
-            continue
-        ch = interfaces.get("org.bluez.GattCharacteristic1")
-        if not ch:
-            continue
-        flags = ch.get("Flags", [])
-        flags = flags.value if isinstance(flags, Variant) else flags
-        uuid = ch.get("UUID", "")
-        uuid = uuid.value if isinstance(uuid, Variant) else uuid
-        if any(f in flags for f in ("notify", "indicate")):
-            candidates.append((path, str(uuid).lower()))
-    for path, uuid in candidates:
-        if uuid == SPO2_NOTIFY.lower() or uuid.startswith(SPO2_PREFERRED_UUIDS):
-            return path
-    return candidates[0][0] if candidates else None
+    def _run(self):
+        warned_missing = False
+        while not self._stop:
+            path = self._find_hidraw()
+            if not path:
+                if not warned_missing:
+                    print("  [SpO2-USB] Oximeter 28e9:028a not found — plug it in / switch it on.")
+                    warned_missing = True
+                time.sleep(2)
+                continue
+            fd = None
+            try:
+                fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+                if not self._exchange(fd, OXI_CMD_STOP, 0xF0):
+                    raise OSError("no answer to stop command")
+                self._exchange(fd, OXI_CMD_INIT0, 0xF2)
+                self._exchange(fd, OXI_CMD_INIT1, 0xF0)
+                self._exchange(fd, OXI_CMD_USER, 0xFE)
+                r = self._exchange(fd, OXI_CMD_MODEL, 0xF1)
+                model = bytes(r[1:9]).decode("ascii", "replace").strip() if r else "?"
+                self._start_live(fd)
+                with self._lock:
+                    self.connected = True
+                    self.on_count += 1
+                warned_missing = False
+                print(f"  [SpO2-USB] Connected on {path} (model {model}) ✓")
+                last_ping = last_data = time.monotonic()
+                while not self._stop:
+                    now = time.monotonic()
+                    if now - last_ping >= 5:
+                        self._write(fd, OXI_CMD_PING)
+                        last_ping = now
+                    if now - last_data > 4:          # stream went quiet: ask again
+                        self._start_live(fd)
+                        last_data = now
+                    rep = self._read(fd, 0.5)
+                    if rep and self._handle_report(rep):
+                        last_data = time.monotonic()
+            except PermissionError:
+                print(f"  [SpO2-USB] Permission denied on {path} — run as root or add the udev rule.")
+                time.sleep(10)
+            except OSError as e:
+                print(f"  [SpO2-USB] Device lost ({e}) — reconnecting...")
+                time.sleep(2)
+            finally:
+                with self._lock:
+                    self.connected = False
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
-async def capture_spo2_new(leds=None):
+
+USB_OXI = UsbOximeter()
+
+
+async def capture_spo2_usb():
+    """Collect SPO2_READINGS valid readings that arrive after this call; return the last."""
     readings = []
-    done_event = asyncio.Event()
-    child = None
-    bus = None
-    char_gatt = None
-    try:
-        async with _ble_adapter_lock:
-            child = await asyncio.to_thread(_bluetoothctl_connect_spo2)
-            if child is None:
+    if not USB_OXI.reading_valid():
+        print(f"  [SpO2] Waiting up to {SPO2_FINGER_WAIT}s for SpO2 data (finger in)...")
+        t0 = time.monotonic()
+        while not USB_OXI.reading_valid():
+            if time.monotonic() - t0 >= SPO2_FINGER_WAIT:
+                print("  [SpO2] No SpO2 data — giving up.")
                 return None
-
-            await asyncio.sleep(2)
-            bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
-            char_path = None
-            for _ in range(10):
-                char_path = await _find_spo2_notify_characteristic(bus)
-                if char_path:
-                    break
-                await asyncio.sleep(1)
-            if not char_path:
-                print("  [SpO2] Notify characteristic not found.")
-                return None
-
-            def on_signal(message):
-                if message.message_type != MessageType.SIGNAL:
-                    return
-                if message.member != "PropertiesChanged" or message.path != char_path:
-                    return
-                if not message.body or message.body[0] != "org.bluez.GattCharacteristic1":
-                    return
-                changed = message.body[1]
-                if not isinstance(changed, dict) or "Value" not in changed:
-                    return
-                value = changed["Value"]
-                data = bytes(value.value if isinstance(value, Variant) else value)
-                if len(data) < 4 or data[0] != 0x81:
-                    return
-                if SPO2_FRAME_ORDER == "pr_spo2":
-                    pr, spo2 = data[1], data[2]
-                else:
-                    spo2, pr = data[1], data[2]
-                pi = round(data[3] / 10.0, 1)
-                if not _spo2_valid(spo2, pr):
-                    return
-                readings.append({"spo2": spo2, "pr": pr, "pi": pi})
-                print(f"  [SpO2] Reading #{len(readings)}: {spo2}% / PR {pr} / PI {pi:.1f}")
-                if len(readings) >= SPO2_READINGS:
-                    done_event.set()
-
-            bus.add_message_handler(on_signal)
-            await bus.call(Message(
-                destination="org.freedesktop.DBus", path="/org/freedesktop/DBus",
-                interface="org.freedesktop.DBus", member="AddMatch", signature="s",
-                body=["type='signal',sender='org.bluez',"
-                      "interface='org.freedesktop.DBus.Properties',"
-                      "member='PropertiesChanged',"
-                      f"path='{char_path}'"],
-            ))
-            char_intro = await bus.introspect("org.bluez", char_path)
-            char_obj = bus.get_proxy_object("org.bluez", char_path, char_intro)
-            char_gatt = char_obj.get_interface("org.bluez.GattCharacteristic1")
-            await char_gatt.call_start_notify()
-
-        print(f"  [SpO2] Notifications enabled. Insert finger. ({SPO2_MEASURE_TIMEOUT}s, {SPO2_READINGS} readings)")
-        try:
-            await asyncio.wait_for(done_event.wait(), timeout=SPO2_MEASURE_TIMEOUT)
-        except asyncio.TimeoutError:
-            print(f"  [SpO2] Timeout after {SPO2_MEASURE_TIMEOUT}s ({len(readings)} valid readings).")
-    except Exception as e:
-        print(f"  [SpO2] D-Bus error: {type(e).__name__}: {e}")
-    finally:
-        if char_gatt:
-            try:
-                await char_gatt.call_stop_notify()
-            except Exception:
-                pass
-        if bus:
-            try:
-                bus.disconnect()
-            except Exception:
-                pass
-        _close_btctl(child)
-
-    if len(readings) >= SPO2_READINGS:
-        last = readings[-1]
-        print(f"  ✓ SpO2 (reading #{SPO2_READINGS}): {last['spo2']}% / PR {last['pr']} / PI {last['pi']:.1f}")
-        return last
+            await asyncio.sleep(0.25)
+    last_seq, _ = USB_OXI.snapshot()
+    print(f"  [SpO2] SpO2 data flowing — collecting {SPO2_READINGS} readings ({SPO2_MEASURE_TIMEOUT}s max)")
+    start = time.monotonic()
+    while time.monotonic() - start < SPO2_MEASURE_TIMEOUT:
+        await asyncio.sleep(0.25)
+        seq, latest = USB_OXI.snapshot()
+        if seq == last_seq or latest is None:
+            continue
+        last_seq = seq
+        spo2, pr, pi = latest
+        if not _spo2_valid(spo2, pr):
+            continue
+        readings.append({"spo2": spo2, "pr": pr, "pi": pi})
+        pi_txt = f"{pi:.1f}" if pi is not None else "-"
+        print(f"  [SpO2] Reading #{len(readings)}: {spo2}% / PR {pr} / PI {pi_txt}")
+        if len(readings) >= SPO2_READINGS:
+            last = readings[-1]
+            print(f"  ✓ SpO2 (reading #{SPO2_READINGS}): {last['spo2']}% / PR {last['pr']} / PI {pi_txt}")
+            return last
+    print(f"  [SpO2] Timeout after {SPO2_MEASURE_TIMEOUT}s ({len(readings)} valid readings).")
     return None
+
 
 class SpO2Session:
     def __init__(self, leds=None):
@@ -869,7 +954,7 @@ class SpO2Session:
         update_status("spo2", "start")
         result = None
         try:
-            result = await capture_spo2_new(leds=self.leds)
+            result = await capture_spo2_usb()
         except Exception as e:
             print(f"  [SpO2] Measurement failed: {type(e).__name__}: {e}")
         finally:
@@ -882,7 +967,7 @@ class SpO2Session:
 # Temperature sensor
 # ---------------------------------------------------------------------------
 
-class TempSensor:
+class TempSession:
     def __init__(self, leds=None):
         self.leds = leds
         self._celsius = None
@@ -899,66 +984,40 @@ class TempSensor:
             except Exception as e:
                 print(f"  [Temp BLE parse error] {e}")
 
-    async def _find_device(self):
-        device = await BleakScanner.find_device_by_address(TEMP_ALLOWED_MAC, timeout=8)
-        if not device:
-            devices = await BleakScanner.discover(timeout=8)
-            for d in devices:
-                if d.name and any(h in d.name.upper() for h in TEMP_NAME_HINTS):
-                    device = d
-                    break
-        return device
-
-    async def read_average(self):
-        await asyncio.sleep(TEMP_WAIT_AFTER_SPO2)
-        self._celsius = None
-        self._done.clear()
-
+    async def run(self, device):
+        update_status("temp", "start")
         if self.leds:
             self.leds.set_gluc_active(True)
-
+        client = None
         try:
-            device = await self._find_device()
-            if not device:
-                print("  [Temp] Thermometer not found.")
-                return None
-
             print(f"  [Temp] Connecting to {device.name or device.address}...")
-            await asyncio.sleep(2)
-            
-            async with BleakClient(device, timeout=TEMP_BLE_CONNECT_TIMEOUT) as client:
-                await client.start_notify(
-                    TEMP_NOTIFY_UUID,
-                    self._on_notify,
-                    bluez=BlueZNotifyArgs(use_start_notify=True),
-                )
-                print(f"  [Temp] Waiting up to {TEMP_BLE_MEASURE_TIMEOUT}s — take a forehead measurement NOW...")
-                update_status("temp", "start")
-                try:
-                    await asyncio.wait_for(self._done.wait(), timeout=TEMP_BLE_MEASURE_TIMEOUT)
-                except asyncio.TimeoutError:
-                    print("  [Temp] Timeout — no packet received.")
-                    update_status("temp", "stop")
-                finally:
-                    try:
-                        await client.stop_notify(TEMP_NOTIFY_UUID)
-                    except Exception:
-                        pass
+            client = BleakClient(device, timeout=TEMP_BLE_CONNECT_TIMEOUT)
+            async with ble_exclusive():
+                await client.connect()
+            await client.start_notify(TEMP_NOTIFY_UUID, self._on_notify, bluez=NOTIFY_ARGS)
+            print(f"  [Temp] Waiting up to {TEMP_BLE_MEASURE_TIMEOUT}s — take a forehead measurement NOW...")
+            try:
+                await asyncio.wait_for(self._done.wait(), timeout=TEMP_BLE_MEASURE_TIMEOUT)
+            except asyncio.TimeoutError:
+                print("  [Temp] Timeout — no packet received.")
+            try:
+                await client.stop_notify(TEMP_NOTIFY_UUID)
+            except Exception:
+                pass
         except Exception as e:
             print(f"  [Temp] BLE failed: {type(e).__name__}: {e}")
-            update_status("temp", "stop")
-            return None
         finally:
+            update_status("temp", "stop")
+            if client:
+                _track(_quick_disconnect(client))
             if self.leds:
                 self.leds.set_gluc_active(False)
 
         if self._celsius is None:
             return None
-
         celsius = self._celsius
         fahrenheit = round(celsius * 9.0 / 5.0 + 32.0, 2)
         print(f"  Temp: {celsius:.2f}C  ({fahrenheit:.2f}F)  [ble_direct]")
-        update_status("temp", "stop")
         return {
             "ambient_c": None,
             "object_c": fahrenheit,
@@ -988,6 +1047,7 @@ async def push_partial(record_base: dict, bp, spo2, temp, partial: bool):
         "temp": temp if temp is not None else NULL_TEMP,
         "partial": partial,
     }
+    _local_publish("vitals_update", snapshot)
     if partial:
         _track(_push_once_async(snapshot))
         return None
@@ -1026,165 +1086,241 @@ async def poll_for_clearvitals(skip_event: asyncio.Event) -> None:
             return
 
 # ---------------------------------------------------------------------------
-# Camera
+# Session state machine
 # ---------------------------------------------------------------------------
+#
+#   IDLE ──(any sensor turns on)──> ACTIVE ──(all 3 read, or 120 s idle)──> LOCKOUT ──> IDLE
+#
+# Each sensor has its own always-running worker. A worker starts a capture the
+# moment its sensor turns on (BLE advertising, or USB oximeter power-on / finger in),
+# as long as the kiosk is IDLE or ACTIVE. The first capture of a patient opens the
+# session; later captures join it. Every result is pushed as a partial right away;
+# a retake overwrites the earlier value. Captures in LOCKOUT are not started.
 
-async def record_video(patient_num: int, leds):
-    ts = datetime.now()
-    date_str = ts.strftime("%Y-%m-%d")
-    time_str = ts.strftime("%H_%M_%S_%d%m%Y")
-    filename = f"{time_str}_patient{patient_num}.mp4"
-    main_folder = VIDEO_BASE_DIR / date_str
-    main_folder.mkdir(parents=True, exist_ok=True)
-    alt_folder = ALT_VIDEO_ROOT / date_str
-    alt_folder.mkdir(parents=True, exist_ok=True)
-    out_path = main_folder / filename
-    alt_path = alt_folder / filename
+class SessionState(Enum):
+    IDLE    = "idle"
+    ACTIVE  = "active"
+    LOCKOUT = "lockout"
 
-    cmd = [
-        "ffmpeg", "-y", "-f", "v4l2",
-        "-input_format", "yuyv422",
-        "-video_size", "1280x720", "-framerate", "15",
-        "-i", CAMERA_DEVICE,
-        "-t", str(CAMERA_RECORD_SECS), "-vcodec", "libx264", "-preset", "ultrafast",
-        str(out_path),
-    ]
 
-    print(f"\n  [Camera] Recording {CAMERA_RECORD_SECS}s -> {out_path}")
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=CAMERA_RECORD_SECS + 15)
-        if proc.returncode == 0:
-            print(f"  [Camera] ✓ Saved: {out_path}")
+class Kiosk:
+    def __init__(self, leds):
+        self.leds = leds
+        self.state = SessionState.IDLE
+        self.events = asyncio.Queue()
+        self.busy = set()
+        self.patient_num = 0
+        self._reset_session()
+
+    def _reset_session(self):
+        self.results = {k: None for k in SENSORS}
+        self.trigger = None
+        self.started_at = None
+        self.last_activity = time.monotonic()
+        self.record_base = None
+        self.partial_pushes = []
+
+    @property
+    def accepting(self):
+        return self.state in (SessionState.IDLE, SessionState.ACTIVE)
+
+    def needs(self, sensor):
+        """Capture this sensor only if the kiosk is open and it has no reading this session."""
+        return self.accepting and not (self.state == SessionState.ACTIVE and self.results[sensor])
+
+    # -- called by workers ---------------------------------------------------
+
+    def sensor_on(self, sensor):
+        self.busy.add(sensor)
+        self.events.put_nowait(("on", sensor, None))
+
+    def sensor_done(self, sensor, result):
+        self.busy.discard(sensor)
+        self.events.put_nowait(("done", sensor, result))
+
+    # -- state machine -------------------------------------------------------
+
+    def _open_session(self, trigger):
+        self.patient_num += 1
+        self._reset_session()
+        self.state = SessionState.ACTIVE
+        self.trigger = trigger
+        self.started_at = datetime.now()
+        self.record_base = {
+            "kiosk_id": KIOSK_ID,
+            "patient_seq": self.patient_num,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+        self.leds.set_state(LEDState.CAPTURE)
+        print(f"\n{'#' * 60}")
+        print(f"# PATIENT #{self.patient_num} @ {self.started_at.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"# Trigger: {trigger.upper()}  — waiting for the other sensors (ends when all 3 are read or {SESSION_IDLE_SECS}s idle)")
+        print("#" * 60)
+
+    def _handle(self, kind, sensor, result):
+        if kind == "on":
+            if not self.accepting:
+                return
+            if self.state == SessionState.IDLE:
+                self._open_session(sensor)
+            if self.state == SessionState.ACTIVE:
+                print(f"  [SM] {sensor.upper()} on — capturing")
+                self.last_activity = time.monotonic()
+        elif kind == "done":
+            if self.state != SessionState.ACTIVE:
+                if result:
+                    print(f"  [SM] {sensor.upper()} result arrived outside a session — ignored")
+                return
+            self.last_activity = time.monotonic()
+            if result:
+                self.results[sensor] = result
+                print(f"  [SM] {sensor.upper()} done — not read again this session")
+                self.partial_pushes.append(_track(push_partial(
+                    self.record_base, bp=self.results["bp"],
+                    spo2=self.results["spo2"], temp=self.results["temp"], partial=True)))
+            got = [k for k in SENSORS if self.results[k]]
+            missing = [k for k in SENSORS if not self.results[k]]
+            print(f"  [SM] have: {', '.join(got) or 'none'} | waiting: {', '.join(missing) or 'none'}")
+
+    def _should_close(self):
+        if self.state != SessionState.ACTIVE or self.busy:
+            return False
+        if all(self.results[k] for k in SENSORS):
+            print("  [SM] All sensors read — closing session")
+            return True
+        if time.monotonic() - self.last_activity >= SESSION_IDLE_SECS:
+            print(f"  [SM] {SESSION_IDLE_SECS}s with no sensor activity — closing session")
+            return True
+        return False
+
+    async def _close_session(self):
+        self.state = SessionState.LOCKOUT
+        r = self.results
+        # let in-flight partial pushes land first, so the final push is always the last one
+        if self.partial_pushes:
+            await asyncio.gather(*self.partial_pushes, return_exceptions=True)
+        print("\n=== Final Push ===")
+        print(json.dumps({**self.record_base,
+                          "bp": r["bp"] or NULL_BP,
+                          "spo2": r["spo2"] or NULL_SPO2,
+                          "temp": r["temp"] or NULL_TEMP}, indent=2))
+        pushed_ok = await push_partial(self.record_base, bp=r["bp"], spo2=r["spo2"],
+                                       temp=r["temp"], partial=False)
+        log_session_csv_row(self.patient_num, self.started_at, datetime.now(), self.trigger.upper(),
+                            r["bp"], r["spo2"], r["temp"], pushed_ok)
+
+        self.leds.set_state(LEDState.POST_FLOW)
+        skip_event = asyncio.Event()
+        poll_task = asyncio.create_task(poll_for_clearvitals(skip_event))
+        lockout_task = asyncio.create_task(asyncio.sleep(LOCKOUT_SECS))
+        await asyncio.wait([poll_task, lockout_task], return_when=asyncio.FIRST_COMPLETED)
+        for t in (poll_task, lockout_task):
+            if not t.done():
+                t.cancel()
+
+        # results that finished during the lockout are dropped
+        while not self.events.empty():
+            self.events.get_nowait()
+        _reset_status_state()
+        self._reset_session()
+        if LOCAL_SOCK is not None:
+            LOCAL_SOCK.new_patient()       # get_vitals must not return this patient's vitals any more
+        self.state = SessionState.IDLE
+        self.leds.set_state(LEDState.WAIT_BP)
+        log_session_divider()
+        print("  [Lockout] Ended. Ready for next patient.")
+        print("\n>>> WAITING FOR PATIENT — switch on any sensor (BP, SpO2, thermometer) <<<\n")
+
+    async def run(self):
+        print("\n>>> WAITING FOR PATIENT — switch on any sensor (BP, SpO2, thermometer) <<<\n")
+        last_idle_print = time.monotonic()
+        while True:
             try:
-                shutil.copy2(out_path, alt_path)
-            except Exception:
+                kind, sensor, result = await asyncio.wait_for(self.events.get(), timeout=0.25)
+                self._handle(kind, sensor, result)
+            except asyncio.TimeoutError:
                 pass
-        else:
-            err = stderr.decode(errors="replace").strip().splitlines()
-            print(f"  [Camera] ffmpeg error: {err[-1] if err else '(no output)'}")
+            if self._should_close():
+                await self._close_session()
+                last_idle_print = time.monotonic()
+            elif self.state == SessionState.IDLE and time.monotonic() - last_idle_print >= PATIENT_IDLE_PRINT_EVERY:
+                print("  ... still waiting for a patient")
+                last_idle_print = time.monotonic()
+
+
+# ---------------------------------------------------------------------------
+# Sensor workers
+# ---------------------------------------------------------------------------
+
+async def _run_capture(kiosk, sensor, coro_factory):
+    kiosk.sensor_on(sensor)
+    result = None
+    try:
+        result = await coro_factory()
     except Exception as e:
-        print(f"  [Camera] Error: {type(e).__name__}: {e}")
+        print(f"  [{sensor.upper()}] capture failed: {type(e).__name__}: {e}")
+    finally:
+        kiosk.sensor_done(sensor, result)
+    return result
 
-# ---------------------------------------------------------------------------
-# Patient capture
-# ---------------------------------------------------------------------------
 
-async def run_patient_capture(patient_num, bp_dev, spo2_dev, temp_sensor, leds):
-    session_started_at = datetime.now()
-    trigger_kind = "BP" if bp_dev else "SpO2"
+async def ble_sensor_worker(kiosk, sensor, mac, session_cls):
+    armed = True
+    fails, fails_patient = 0, None
+    while True:
+        await asyncio.sleep(0.2)
+        if not BLE.is_on(mac):
+            if BLE.silent_for(mac) >= BLE_REARM_GAP_SECS:
+                armed = True        # switched off long enough: next power-on is a new patient
+            continue
+        if not armed or not kiosk.needs(sensor):
+            continue
+        device = BLE.device(mac)
+        if device is None:
+            continue
+        armed = False
+        result = await _run_capture(kiosk, sensor, lambda: session_cls(leds=kiosk.leds).run(device))
+        # While connected the sensor does not advertise; measure the silence gap from now,
+        # otherwise a long connection looks like "switched off" and re-triggers it.
+        BLE.touch(mac)
+        if not result:
+            if fails_patient != kiosk.patient_num:
+                fails, fails_patient = 0, kiosk.patient_num
+            fails += 1
+            if fails < CAPTURE_MAX_FAILS:
+                await asyncio.sleep(CAPTURE_RETRY_SECS)
+                armed = True        # no reading: one more attempt while it is still on
+            else:
+                print(f"  [{sensor.upper()}] {fails} attempts without a reading — switch it off and on to retry")
 
-    print(f"\n{'#' * 60}")
-    print(f"# PATIENT #{patient_num} @ {session_started_at.strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"# Trigger: {trigger_kind}  |  bp_dev={'yes' if bp_dev else 'no'}  spo2_dev={'yes' if spo2_dev else 'no'}")
-    print("#" * 60)
 
-    record_base = {
-        "kiosk_id": KIOSK_ID,
-        "patient_seq": patient_num,
-        "ts": datetime.now(timezone.utc).isoformat(),
-    }
+async def spo2_worker(kiosk):
+    """Start an SpO2 capture when the oximeter powers on, OR whenever valid SpO2 data is
+    being read but no capture is running (the oximeter can stay powered on over USB, so a
+    power-on edge does not always happen). SpO2Session.run() sends spo2:start first."""
+    boot = time.monotonic()
+    seen_count = USB_OXI.on_count
+    armed, pending_on = True, False
+    while True:
+        await asyncio.sleep(0.2)
+        now = time.monotonic()
+        if USB_OXI.on_count != seen_count:            # oximeter powered on / reconnected
+            seen_count = USB_OXI.on_count
+            if now - boot >= SPO2_BOOT_IGNORE_SECS:
+                pending_on, armed = True, True
+        valid = USB_OXI.reading_valid()
+        if not valid and now - USB_OXI.last_valid_t >= SPO2_REARM_FINGER_OUT_SECS:
+            armed = True                               # no valid data for a while: finger was taken out
+        if not (armed and kiosk.needs("spo2") and USB_OXI.connected and (pending_on or valid)):
+            continue
+        if valid and not pending_on:
+            print("  [SpO2] SpO2 data detected without spo2:start — starting SpO2 now")
+        armed, pending_on = False, False
+        result = await _run_capture(kiosk, "spo2", lambda: SpO2Session(leds=kiosk.leds).run(USB_OXI))
+        if not result:
+            await asyncio.sleep(CAPTURE_RETRY_SECS)
+            armed = True
 
-    leds.set_state(LEDState.CAPTURE)
-    leds.set_bp_active(False)
-    leds.set_spo2_active(False)
-    leds.set_gluc_active(False)
-
-    print("\n=== BP + SpO2 (parallel) ===")
-
-    bp_result = None
-    spo2_result = None
-
-    async def _run_bp(device):
-        return await BPSession(leds=leds).run(device)
-
-    async def _scan_then_bp():
-        found = await scan_for_specific_device("BP", CONNECT_TIMEOUT, leds=leds)
-        if found:
-            return await BPSession(leds=leds).run(found)
-        return None
-
-    async def _run_spo2(device):
-        await asyncio.sleep(4)
-        return await SpO2Session(leds=leds).run(device)
-
-    async def _scan_then_spo2():
-        found = await scan_for_specific_device("SpO2", SPO2_SCAN_TIMEOUT, leds=leds)
-        if found:
-            return await SpO2Session(leds=leds).run(found)
-        print("  [Flow] SpO2 device not found during scan — skipping.")
-        return None
-
-    bp_coro = _run_bp(bp_dev) if bp_dev else _scan_then_bp()
-    spo2_coro = _run_spo2(spo2_dev) if spo2_dev else _scan_then_spo2()
-
-    bp_task = asyncio.create_task(bp_coro)
-    spo2_task = asyncio.create_task(spo2_coro)
-
-    pending = {bp_task, spo2_task}
-    while pending:
-        done_now, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-
-        for task in done_now:
-            try:
-                result = task.result()
-            except Exception:
-                result = None
-
-            if task is bp_task:
-                bp_result = result
-                if bp_result:
-                    await push_partial(record_base, bp=bp_result, spo2=spo2_result, temp=None, partial=True)
-            elif task is spo2_task:
-                spo2_result = result
-                if spo2_result:
-                    await push_partial(record_base, bp=bp_result, spo2=spo2_result, temp=None, partial=True)
-
-    print("\n=== Temperature ===")
-    temp_result = await temp_sensor.read_average()
-
-    if temp_result:
-        await push_partial(record_base, bp=bp_result, spo2=spo2_result, temp=temp_result, partial=True)
-
-    print("\n=== Camera ===")
-    await record_video(patient_num, leds)
-
-    print("\n=== Final Push ===")
-    record_final = {
-        **record_base,
-        "bp":   bp_result   if bp_result   else NULL_BP,
-        "spo2": spo2_result if spo2_result else NULL_SPO2,
-        "temp": temp_result if temp_result else NULL_TEMP,
-    }
-    print(json.dumps(record_final, indent=2))
-    pushed_ok = await push_partial(
-        record_base, bp=bp_result, spo2=spo2_result,
-        temp=temp_result, partial=False
-    )
-
-    session_ended_at = datetime.now()
-    log_session_csv_row(
-        patient_num, session_started_at, session_ended_at, trigger_kind,
-        bp_result, spo2_result, temp_result, pushed_ok
-    )
-
-    leds.set_state(LEDState.POST_FLOW)
-    skip_event = asyncio.Event()
-    poll_task = asyncio.create_task(poll_for_clearvitals(skip_event))
-    lockout_task = asyncio.create_task(asyncio.sleep(LOCKOUT_SECS))
-
-    await asyncio.wait([poll_task, lockout_task], return_when=asyncio.FIRST_COMPLETED)
-    for t in (poll_task, lockout_task):
-        if not t.done():
-            t.cancel()
-
-    leds.set_state(LEDState.WAIT_BP)
-    log_session_divider()
-    print("  [Lockout] Ended. Ready for next patient.\n")
 
 # ---------------------------------------------------------------------------
 # Main
@@ -1192,36 +1328,51 @@ async def run_patient_capture(patient_num, bp_dev, spo2_dev, temp_sensor, leds):
 
 async def main():
     leds = LEDController()
-    temp_sensor = TempSensor(leds=leds)
-    patient_num = 0
+    USB_OXI.start()
+    kiosk = Kiosk(leds)
 
     led_task = asyncio.create_task(leds.run())
     leds.set_state(LEDState.WAIT_BP)
 
     print("\n" + "=" * 60)
-    print("  O-Health Vitals Kiosk — rpi28")
-    print("  [build] spo2-btctl v3 active")
+    print(f"  O-Health Vitals Kiosk — {KIOSK_ID}")
+    print("  [build] state-machine v1 (any sensor starts) + spo2-usb-hid (CMS50E)")
     print("=" * 60)
 
-    await drain_spool()
-
+    global LOCAL_SOCK
     try:
-        while True:
-            _reset_status_state()
-            bp_dev, spo2_dev = await wait_for_patient_device(leds)
-            patient_num += 1
-            await run_patient_capture(patient_num, bp_dev, spo2_dev, temp_sensor, leds)
+        import vitals_local_socket
+        LOCAL_SOCK = vitals_local_socket.start(KIOSK_ID, print)
+    except (Exception, SystemExit) as e:
+        LOCAL_SOCK = None
+        print(f"  [warn] Local socket not started ({type(e).__name__}: {e}) -- vitals still go to the backend")
+
+    await drain_spool()
+    await BLE.start_scan()
+
+    tasks = [
+        asyncio.create_task(BLE.keep_scanning()),
+        asyncio.create_task(ble_sensor_worker(kiosk, "bp", BP_ALLOWED_MAC, BPSession)),
+        asyncio.create_task(ble_sensor_worker(kiosk, "temp", TEMP_ALLOWED_MAC, TempSession)),
+        asyncio.create_task(spo2_worker(kiosk)),
+    ]
+    try:
+        await kiosk.run()
     except KeyboardInterrupt:
         print("\n  Shut Down")
     finally:
+        for t in tasks:
+            t.cancel()
+        await BLE.stop_scan()
+        USB_OXI.stop()
         leds.shutdown()
         led_task.cancel()
         try:
             await led_task
         except asyncio.CancelledError:
             pass
-        _console_log_fh.close()
         print("  Goodbye.")
+        _console_log_fh.close()
 
 if __name__ == "__main__":
     asyncio.run(main())
